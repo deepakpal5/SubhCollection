@@ -2,6 +2,54 @@ import { useEffect, useState, useCallback } from 'react';
 import { apiRequest } from '../api';
 import { buildCustomerHeaders } from '../storage';
 
+function toValidNumber(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function resolveItemPricing(variant) {
+  const mrp =
+    toValidNumber(variant?.mrp_price) ??
+    toValidNumber(variant?.mrp) ??
+    toValidNumber(variant?.price) ??
+    0;
+
+  const rawSale = toValidNumber(variant?.sale_price);
+
+  const hasSalePrice = rawSale !== null && rawSale > 0;
+  const effectivePrice = hasSalePrice ? rawSale : mrp;
+  const hasDiscount = mrp > 0 && hasSalePrice && rawSale < mrp;
+  const discountPercent = hasDiscount ? Math.round(((mrp - rawSale) / mrp) * 100) : 0;
+
+  return {
+    mrp,
+    salePrice: effectivePrice,
+    hasDiscount,
+    discountPercent
+  };
+}
+
+function getVariantsList(product) {
+ 
+  if (Array.isArray(product?.variants_json) && product.variants_json.length > 0) {
+    return product.variants_json;
+  }
+  return [];
+}
+
+function getFirstVariant(product) {
+  const list = getVariantsList(product);
+  return list[0] || null;
+}
+
+function getProductImageUrl(product) {
+  if (product?.primary_image) return product.primary_image;
+  const firstImg = Array.isArray(product?.images) ? product.images[0] : null;
+  if (typeof firstImg === 'string') return firstImg;
+  return firstImg?.image_url || 'https://placehold.co/600x450?text=Subh+Collection';
+}
+
 export default function ShopPage({
   testUserId,
   onCartUpdated,
@@ -10,8 +58,8 @@ export default function ShopPage({
   const [categories, setCategories] = useState([]);
   const [selectedCategory, setSelectedCategory] = useState('');
   const [localSearch, setLocalSearch] = useState('');
-  const [priceRange, setPriceRange] = useState('all'); // 'all' | 'under-500' | '500-1000' | '1000-2000' | 'above-2000'
-  const [sortBy, setSortBy] = useState('featured'); // 'featured' | 'price_asc' | 'price_desc'
+  const [priceRange, setPriceRange] = useState('all');
+  const [sortBy, setSortBy] = useState('featured');
 
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -23,7 +71,10 @@ export default function ShopPage({
 
   useEffect(() => {
     apiRequest('/products/categories')
-      .then(setCategories)
+      .then((data) => {
+        const list = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+        setCategories(list);
+      })
       .catch((err) => console.error('Categories error:', err.message));
   }, []);
 
@@ -35,8 +86,9 @@ export default function ShopPage({
       if (selectedCategory) params.set('category', selectedCategory);
       if (localSearch.trim()) params.set('q', localSearch.trim());
       const qs = params.toString() ? `?${params.toString()}` : '';
-      const data = await apiRequest(`/products${qs}`);
-      setProducts(data);
+      const res = await apiRequest(`/products${qs}`);
+      const list = Array.isArray(res) ? res : Array.isArray(res?.data) ? res.data : [];
+      setProducts(list);
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -51,11 +103,16 @@ export default function ShopPage({
   async function openProductModal(product) {
     setErrorMsg('');
     try {
-      const detail = await apiRequest(`/products/${product.slug}`);
+      const res = await apiRequest(`/products/${product.slug}`);
+      const rawDetail =
+        res?.data && typeof res.data === 'object' && !Array.isArray(res.data) ? res.data : res;
+      const variants = getVariantsList(rawDetail);
+      const detail = { ...rawDetail, variants };
       setActiveProduct(detail);
+
       const firstInStock =
-        detail.variants?.find((v) => Number(v.stock_qty) > 0) || detail.variants?.[0];
-      setSelectedVariantId(firstInStock ? firstInStock.id : null);
+        variants.find((v) => Number(v.stock_qty ?? 0) > 0) || variants[0] || null;
+      setSelectedVariantId(firstInStock ? Number(firstInStock.id) : null);
       setAddQty(1);
     } catch (err) {
       setErrorMsg(err.message);
@@ -69,7 +126,7 @@ export default function ShopPage({
       const updated = await apiRequest('/cart/items', {
         method: 'POST',
         headers: buildCustomerHeaders(testUserId),
-        body: JSON.stringify({ variant_id: selectedVariantId, quantity: Number(addQty) })
+        body: JSON.stringify({ variant_id: Number(selectedVariantId), quantity: Number(addQty) })
       });
       onCartUpdated(updated, { openDrawer: true });
       setActiveProduct(null);
@@ -78,28 +135,31 @@ export default function ShopPage({
     }
   }
 
-  // Filter by selected price slab and sort
   const filteredProducts = [...products]
     .filter((prod) => {
-      const price = Number(prod.base_price || 0);
-      if (priceRange === 'under-500') return price < 500;
-      if (priceRange === '500-1000') return price >= 500 && price <= 1000;
-      if (priceRange === '1000-2000') return price > 1000 && price <= 2000;
-      if (priceRange === 'above-2000') return price > 2000;
+      const { salePrice } = resolveItemPricing(getFirstVariant(prod));
+      if (priceRange === 'under-500') return salePrice < 500;
+      if (priceRange === '500-1000') return salePrice >= 500 && salePrice <= 1000;
+      if (priceRange === '1000-2000') return salePrice > 1000 && salePrice <= 2000;
+      if (priceRange === 'above-2000') return salePrice > 2000;
       return true;
     })
     .sort((a, b) => {
-      if (sortBy === 'price_asc') return Number(a.base_price) - Number(b.base_price);
-      if (sortBy === 'price_desc') return Number(b.base_price) - Number(a.base_price);
+      const priceA = resolveItemPricing(getFirstVariant(a)).salePrice;
+      const priceB = resolveItemPricing(getFirstVariant(b)).salePrice;
+      if (sortBy === 'price_asc') return priceA - priceB;
+      if (sortBy === 'price_desc') return priceB - priceA;
       return 0;
     });
 
-  const chosenVariant = activeProduct?.variants?.find((v) => v.id === Number(selectedVariantId));
+  const modalVariants = activeProduct ? getVariantsList(activeProduct) : [];
+  const chosenVariant =
+    modalVariants.find((v) => Number(v.id) === Number(selectedVariantId)) || null;
+  const chosenPricing = chosenVariant ? resolveItemPricing(chosenVariant) : null;
 
   return (
     <>
       <nav className="category-bar shop-filter-bar">
-        {/* Left: Category Filter Pills */}
         <div className="category-pills-group">
           <button
             type="button"
@@ -120,7 +180,6 @@ export default function ShopPage({
           ))}
         </div>
 
-        {/* Right: Price Filter, Price Sort & Search Bar */}
         <div className="shop-right-controls">
           <select
             className="filter-select compact-select"
@@ -192,52 +251,78 @@ export default function ShopPage({
           </div>
         ) : (
           <div className="product-grid">
-            {filteredProducts.map((prod) => (
-              <article key={prod.id} className="product-card">
-                <div
-                  className="img-frame"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => onOpenDetail && onOpenDetail(prod.slug)}
-                >
-                  <img
-                    src={prod.primary_image || 'https://placehold.co/600x450?text=Subh+Collection'}
-                    alt={prod.title}
-                    onError={(e) => {
-                      e.currentTarget.src = 'https://placehold.co/600x450?text=Subh+Collection';
-                    }}
-                  />
-                  {Number(prod.is_fragile) === 1 && (
-                    <span className="badge fragile">Fragile Decor</span>
-                  )}
-                </div>
+            {filteredProducts.map((prod) => {
+              const variants = getVariantsList(prod);
+              const firstVariant = variants[0] || null;
+              const pricing = resolveItemPricing(firstVariant);
+              const stockCount = Number(
+                prod.total_stock ??
+                  variants.reduce((sum, v) => sum + Number(v.stock_qty ?? v.stock ?? 0), 0)
+              );
 
-                <div className="card-body">
-                  <h3
+              return (
+                <article key={prod.id} className="product-card">
+                  <div
+                    className="img-frame"
                     style={{ cursor: 'pointer' }}
                     onClick={() => onOpenDetail && onOpenDetail(prod.slug)}
                   >
-                    {prod.title}
-                  </h3>
-                  <p className="desc">{prod.description}</p>
-                  <div className="price-row">
-                    <span className="price">₹{Number(prod.base_price).toFixed(0)}</span>
-                    <span className="stock">
-                      {Number(prod.total_stock) > 0
-                        ? `${prod.total_stock} left`
-                        : 'Out of stock'}
-                    </span>
+                    <img
+                      src={getProductImageUrl(prod)}
+                      alt={prod.title}
+                      onError={(e) => {
+                        e.currentTarget.src = 'https://placehold.co/600x450?text=Subh+Collection';
+                      }}
+                    />
+                    {Number(prod.is_fragile) === 1 && (
+                      <span className="badge fragile">Fragile Decor</span>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    disabled={Number(prod.total_stock) <= 0}
-                    onClick={() => openProductModal(prod)}
-                  >
-                    {Number(prod.total_stock) > 0 ? 'Select Variant' : 'Sold Out'}
-                  </button>
-                </div>
-              </article>
-            ))}
+
+                  <div className="card-body">
+                    <h3
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => onOpenDetail && onOpenDetail(prod.slug)}
+                    >
+                      {prod.title}
+                    </h3>
+                    <p className="desc">{prod.short_description || prod.description}</p>
+                    <div className="price-row">
+                      <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px', flexWrap: 'wrap' }}>
+                        <span className="price">₹{pricing.salePrice.toFixed(0)}</span>
+                        {pricing.hasDiscount && (
+                          <>
+                            <span
+                              className="sub-meta"
+                              style={{ textDecoration: 'line-through', fontSize: '0.85rem' }}
+                            >
+                              MRP ₹{pricing.mrp.toFixed(0)}
+                            </span>
+                            <span
+                              className="default-badge"
+                              style={{ backgroundColor: '#dcfce7', color: '#166534', fontSize: '0.72rem' }}
+                            >
+                              {pricing.discountPercent}% OFF
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <span className="stock">
+                        {stockCount > 0 ? `${stockCount} left` : 'Out of stock'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      disabled={stockCount <= 0}
+                      onClick={() => openProductModal(prod)}
+                    >
+                      {stockCount > 0 ? 'Select Variant' : 'Sold Out'}
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
           </div>
         )}
       </main>
@@ -260,22 +345,39 @@ export default function ShopPage({
             <form onSubmit={handleAddToCart}>
               <label className="field-label">Choose Variant (Size / Age / Set)</label>
               <div className="variant-list">
-                {activeProduct.variants?.map((v) => (
-                  <button
-                    type="button"
-                    key={v.id}
-                    disabled={Number(v.stock_qty) <= 0}
-                    className={selectedVariantId === v.id ? 'variant-chip active' : 'variant-chip'}
-                    onClick={() => {
-                      setSelectedVariantId(v.id);
-                      setAddQty(1);
-                    }}
-                  >
-                    <span>{v.variant_label}</span>
-                    <strong>₹{Number(v.price).toFixed(0)}</strong>
-                    <small>{Number(v.stock_qty) > 0 ? `${v.stock_qty} left` : 'Out'}</small>
-                  </button>
-                ))}
+                {modalVariants.map((v, idx) => {
+                  const vId = Number(v.id ?? idx + 1);
+                  const vStock = Number(v.stock_qty ?? v.stock ?? 0);
+                  const vPricing = resolveItemPricing(v);
+                  const isSelected = Number(selectedVariantId) === vId;
+
+                  return (
+                    <button
+                      type="button"
+                      key={vId}
+                      disabled={vStock <= 0}
+                      className={isSelected ? 'variant-chip active' : 'variant-chip'}
+                      onClick={() => {
+                        setSelectedVariantId(vId);
+                        setAddQty(1);
+                      }}
+                    >
+                      <span>{v.variant_label || v.label || `Option ${idx + 1}`}</span>
+                      <div style={{ display: 'flex', alignItems: 'baseline', gap: '5px' }}>
+                        <strong>₹{vPricing.salePrice.toFixed(0)}</strong>
+                        {vPricing.hasDiscount && (
+                          <small
+                            className="sub-meta"
+                            style={{ textDecoration: 'line-through', fontSize: '0.75rem' }}
+                          >
+                            ₹{vPricing.mrp.toFixed(0)}
+                          </small>
+                        )}
+                      </div>
+                      <small>{vStock > 0 ? `${vStock} left` : 'Out'}</small>
+                    </button>
+                  );
+                })}
               </div>
 
               {chosenVariant && (
@@ -285,23 +387,26 @@ export default function ShopPage({
                     <input
                       type="number"
                       min="1"
-                      max={chosenVariant.stock_qty}
+                      max={Number(chosenVariant.stock_qty ?? chosenVariant.stock ?? 1)}
                       value={addQty}
                       onChange={(e) => setAddQty(e.target.value)}
                     />
                   </label>
-                  <span className="sku-tag">SKU: {chosenVariant.sku}</span>
+                  <span className="sku-tag">SKU: {chosenVariant.sku || activeProduct.sku}</span>
                 </div>
               )}
 
               <button
                 type="submit"
                 className="primary-btn full"
-                disabled={!chosenVariant || Number(chosenVariant.stock_qty) <= 0}
+                disabled={
+                  !chosenVariant ||
+                  Number(chosenVariant.stock_qty ?? chosenVariant.stock ?? 0) <= 0
+                }
               >
                 Add to Cart · ₹
-                {chosenVariant
-                  ? (Number(chosenVariant.price) * Number(addQty || 1)).toFixed(2)
+                {chosenVariant && chosenPricing
+                  ? (chosenPricing.salePrice * Number(addQty || 1)).toFixed(2)
                   : '0.00'}
               </button>
             </form>

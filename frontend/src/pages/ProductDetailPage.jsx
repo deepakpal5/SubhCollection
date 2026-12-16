@@ -2,6 +2,52 @@ import { useEffect, useState, useCallback } from 'react';
 import { apiRequest } from '../api';
 import { buildCustomerHeaders } from '../storage';
 
+function toPositiveNumber(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function resolvePricing(variant) {
+  const mrp =
+    toPositiveNumber(variant?.mrp_price) ??
+    toPositiveNumber(variant?.mrp) ??
+    toPositiveNumber(variant?.price) ??
+    0;
+
+  const sale = toPositiveNumber(variant?.sale_price);
+  const hasDiscount = sale !== null && mrp > 0 && sale < mrp;
+  const salePrice = sale !== null ? sale : mrp;
+  const discountPercent = hasDiscount ? Math.round(((mrp - sale) / mrp) * 100) : 0;
+
+  return {
+    mrp,
+    salePrice,
+    hasDiscount,
+    discountPercent
+  };
+}
+
+function getProductVariants(detail) {
+  if (Array.isArray(detail?.variants) && detail.variants.length > 0) {
+    return detail.variants;
+  }
+  if (Array.isArray(detail?.variants_json) && detail.variants_json.length > 0) {
+    return detail.variants_json;
+  }
+  return [];
+}
+
+function normalizeImageList(detail) {
+  const raw = Array.isArray(detail?.images) ? detail.images : [];
+  const urls = raw
+    .map((img) => (typeof img === 'string' ? img : img?.image_url || img?.url || ''))
+    .filter(Boolean);
+  if (urls.length > 0) return urls;
+  if (detail?.primary_image) return [detail.primary_image];
+  return ['https://placehold.co/600x500?text=Subh+Collection'];
+}
+
 export default function ProductDetailPage({
   slug,
   testUserId,
@@ -25,7 +71,7 @@ export default function ProductDetailPage({
   const loadReviews = useCallback(() => {
     if (!slug) return;
     apiRequest(`/products/${slug}/reviews`)
-      .then(setReviews)
+      .then((res) => setReviews(Array.isArray(res) ? res : res?.data || []))
       .catch(() => {});
   }, [slug]);
 
@@ -38,15 +84,15 @@ export default function ProductDetailPage({
     setLoading(true);
     setErrorMsg('');
     apiRequest(`/products/${slug}`)
-      .then((detail) => {
+      .then((res) => {
+        const detail = res?.data || res;
         setProduct(detail);
-        const imgs = detail.images || [];
-        setSelectedImage(
-          imgs[0]?.image_url || detail.primary_image || 'https://placehold.co/600x500?text=Subh+Collection'
-        );
-        const firstInStock =
-          detail.variants?.find((v) => Number(v.stock_qty) > 0) || detail.variants?.[0];
-        setSelectedVariantId(firstInStock ? firstInStock.id : null);
+        const imgs = normalizeImageList(detail);
+        setSelectedImage(imgs[0] || 'https://placehold.co/600x500?text=Subh+Collection');
+        const variants = getProductVariants(detail);
+        const initialVariant =
+          variants.find((v) => Number(v.stock_qty ?? 0) > 0) || variants[0] || null;
+        setSelectedVariantId(initialVariant ? Number(initialVariant.id) : null);
         setQty(1);
       })
       .catch((err) => setErrorMsg(err.message))
@@ -72,8 +118,16 @@ export default function ProductDetailPage({
     );
   }
 
-  const chosenVariant = product.variants?.find((v) => v.id === Number(selectedVariantId));
-  const outOfStock = !chosenVariant || Number(chosenVariant.stock_qty) <= 0;
+  const galleryImages = normalizeImageList(product);
+  const variants = getProductVariants(product);
+  const chosenVariant =
+    variants.find((v) => Number(v.id) === Number(selectedVariantId)) || variants[0] || null;
+  const outOfStock = !chosenVariant || Number(chosenVariant.stock_qty ?? 0) <= 0;
+  const activePricing = resolvePricing(chosenVariant);
+  const isReturnable =
+    product?.specs?.is_returnable !== undefined
+      ? Boolean(product.specs.is_returnable)
+      : Number(product?.is_returnable ?? 1) === 1;
 
   async function handleSubmitReview(e) {
     e.preventDefault();
@@ -94,13 +148,13 @@ export default function ProductDetailPage({
   }
 
   async function addItemToCart({ openCheckout = false } = {}) {
-    if (outOfStock) return;
+    if (outOfStock || !chosenVariant) return;
     setAdding(true);
     try {
       const updated = await apiRequest('/cart/items', {
         method: 'POST',
         headers: buildCustomerHeaders(testUserId),
-        body: JSON.stringify({ variant_id: chosenVariant.id, quantity: Number(qty) })
+        body: JSON.stringify({ variant_id: Number(chosenVariant.id), quantity: Number(qty) })
       });
       if (openCheckout) {
         onCartUpdated(updated, { openDrawer: false });
@@ -124,7 +178,6 @@ export default function ProductDetailPage({
       </div>
 
       <div className="pdp-grid">
-        {/* Left: Image Gallery */}
         <div className="pdp-gallery">
           <div className="pdp-main-img">
             <img
@@ -135,31 +188,46 @@ export default function ProductDetailPage({
               }}
             />
           </div>
-          {(product.images || []).length > 1 && (
+          {galleryImages.length > 1 && (
             <div className="pdp-thumbs">
-              {product.images.map((img) => (
+              {galleryImages.map((imgUrl, idx) => (
                 <button
                   type="button"
-                  key={img.id}
-                  className={selectedImage === img.image_url ? 'thumb-btn active' : 'thumb-btn'}
-                  onClick={() => setSelectedImage(img.image_url)}
+                  key={`${imgUrl}-${idx}`}
+                  className={selectedImage === imgUrl ? 'thumb-btn active' : 'thumb-btn'}
+                  onClick={() => setSelectedImage(imgUrl)}
                 >
-                  <img src={img.image_url} alt="" />
+                  <img src={imgUrl} alt="" />
                 </button>
               ))}
             </div>
           )}
         </div>
 
-        {/* Right: Product Info & Actions */}
         <div className="pdp-info-card">
           <span className="cat-label">{product.category_name}</span>
           <h1 className="pdp-title">{product.title}</h1>
 
           <div className="pdp-price-block">
-            <span className="pdp-price">
-              ₹{chosenVariant ? Number(chosenVariant.price).toFixed(2) : Number(product.base_price).toFixed(2)}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
+              <span className="pdp-price">₹{activePricing.salePrice.toFixed(2)}</span>
+              {activePricing.hasDiscount && (
+                <>
+                  <span
+                    className="sub-meta"
+                    style={{ textDecoration: 'line-through', fontSize: '1rem' }}
+                  >
+                    MRP ₹{activePricing.mrp.toFixed(2)}
+                  </span>
+                  <span
+                    className="default-badge"
+                    style={{ backgroundColor: '#dcfce7', color: '#166534', fontWeight: 700 }}
+                  >
+                    {activePricing.discountPercent}% OFF
+                  </span>
+                </>
+              )}
+            </div>
             <span className="sub-meta">Inclusive of all taxes</span>
           </div>
 
@@ -170,28 +238,45 @@ export default function ProductDetailPage({
               <span className="badge fragile">Fragile · Extra Cushion Packing</span>
             )}
             <span className="default-badge">
-              {Number(product.is_returnable) === 1 ? '7-Day Easy Exchange' : 'Non-Returnable Item'}
+              {isReturnable ? '7-Day Easy Exchange' : 'Non-Returnable Item'}
             </span>
           </div>
 
           <label className="field-label">Select Size / Age / Set</label>
           <div className="variant-list">
-            {(product.variants || []).map((v) => (
-              <button
-                type="button"
-                key={v.id}
-                disabled={Number(v.stock_qty) <= 0}
-                className={selectedVariantId === v.id ? 'variant-chip active' : 'variant-chip'}
-                onClick={() => {
-                  setSelectedVariantId(v.id);
-                  setQty(1);
-                }}
-              >
-                <span>{v.variant_label}</span>
-                <strong>₹{Number(v.price).toFixed(0)}</strong>
-                <small>{Number(v.stock_qty) > 0 ? `${v.stock_qty} in stock` : 'Sold out'}</small>
-              </button>
-            ))}
+            {variants.map((v) => {
+              const vId = Number(v.id);
+              const vPrice = resolvePricing(v);
+              const inStock = Number(v.stock_qty ?? 0) > 0;
+              return (
+                <button
+                  type="button"
+                  key={vId}
+                  disabled={!inStock}
+                  className={
+                    Number(chosenVariant?.id) === vId ? 'variant-chip active' : 'variant-chip'
+                  }
+                  onClick={() => {
+                    setSelectedVariantId(vId);
+                    setQty(1);
+                  }}
+                >
+                  <span>{v.variant_label}</span>
+                  <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px' }}>
+                    <strong>₹{vPrice.salePrice.toFixed(0)}</strong>
+                    {vPrice.hasDiscount && (
+                      <small
+                        className="sub-meta"
+                        style={{ textDecoration: 'line-through', fontSize: '0.78rem' }}
+                      >
+                        ₹{vPrice.mrp.toFixed(0)}
+                      </small>
+                    )}
+                  </div>
+                  <small>{inStock ? `${v.stock_qty} in stock` : 'Sold out'}</small>
+                </button>
+              );
+            })}
           </div>
 
           {chosenVariant && (
@@ -229,20 +314,19 @@ export default function ProductDetailPage({
               onClick={() => addItemToCart({ openCheckout: true })}
             >
               Buy Now · ₹
-              {chosenVariant ? (Number(chosenVariant.price) * Number(qty || 1)).toFixed(0) : '0'}
+              {chosenVariant ? (activePricing.salePrice * Number(qty || 1)).toFixed(0) : '0'}
             </button>
           </div>
 
           {product.care_instructions && (
             <div className="care-box">
-              <strong>Wash & Care Instructions</strong>
+              <strong>Wash &amp; Care Instructions</strong>
               <p>{product.care_instructions}</p>
             </div>
           )}
         </div>
       </div>
 
-      {/* Full-width Customer Reviews Section below PDP Grid */}
       <section className="admin-card" style={{ marginTop: '24px' }}>
         <h3>Customer Reviews ({reviews.length})</h3>
 

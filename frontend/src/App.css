@@ -2515,3 +2515,241 @@ body,
   font-size: 0.82rem;
   color: #9ca3af;
 }
+
+
+
+/* Fix left sidebar hero card text wrapping & avatar alignment */
+.profile-hero-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: linear-gradient(145deg, #fffaf2 0%, #f9ebd6 100%);
+  border: 1px solid #e7d2b3;
+  box-shadow: 0 8px 20px rgba(122, 56, 15, 0.06);
+}
+
+.dp-upload-wrap {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.dp-avatar-btn {
+  position: relative;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  overflow: visible;
+  border: 2px solid #b45309;
+  box-shadow: 0 4px 12px rgba(154, 52, 18, 0.18);
+  cursor: pointer;
+}
+
+.dp-avatar-img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+
+.dp-camera-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #9a3412;
+  color: #fff;
+  font-size: 0.68rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid #fffaf2;
+}
+
+.profile-identity-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+}
+
+.profile-identity-meta .hello-name,
+.profile-identity-meta .sub-meta {
+  display: block;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+
+
+
+
+.email-text {
+
+ margin-top: -10px;
+  background: transparent;
+  color: #4e3e39;
+  font-size: 0.65rem;
+  font-weight: 600;
+}
+
+.dp-text-btn {
+  margin-top: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #9a3412;
+  font-size: 0.8rem;
+  font-weight: 1200;
+  cursor: pointer;
+  text-decoration: underline;
+  display: inline-block;
+}
+
+/* Fix Profile Picture (DP) settings row alignment */
+.dp-settings-box {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  margin-bottom: 18px;
+  border-radius: 12px;
+  background: #fdf8f0;
+  border: 1px solid #ead8be;
+  text-align: left;
+}
+
+.avatar-circle.dp-large {
+  flex: 0 0 68px;
+  width: 68px;
+  height: 68px;
+  font-size: 1.5rem;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 2px solid #c26a23;
+}
+
+.dp-settings-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 3px;
+  min-width: 0;
+}
+
+/* Prevent top-right user avatar badge from clipping */
+.user-pill .avatar-circle,
+.profile-pill .avatar-circle,
+[class*="user"] .avatar-circle {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  font-size: 0.82rem;
+}
+
+
+
+
+.subh-admin-banner {
+  background: linear-gradient(145deg, #fffaf2 0%, #f9ebd6 100%);
+  border: 1px solid #e7d2b3;
+  border-radius: 16px;
+  padding: 20px 22px;
+  margin-bottom: 18px;
+}
+
+.subh-admin-banner-inner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.subh-admin-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.subh-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.subh-kpi-card {
+  background: #ffffff;
+  border: 1px solid #eadfd0;
+  border-radius: 14px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.subh-kpi-card strong {
+  font-size: 1.45rem;
+  color: #3a1d0d;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.subh-kpi-pill {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fff3e0;
+  color: #9a3412;
+  border: 1px solid #f3cfa3;
+}
+
+.subh-admin-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.subh-admin-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.subh-scroll-list {
+  max-height: 780px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+@media (max-width: 960px) {
+  .subh-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .subh-admin-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 540px) {
+  .subh-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+.variant-row-grid {
+  align-items: end;
+}

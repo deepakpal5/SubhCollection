@@ -1,53 +1,95 @@
-import { useState } from 'react';
-
-const FREE_SHIPPING_THRESHOLD = 999;
-const SHIPPING_SLAB_RATE = 60;
-const SHIPPING_SLAB_GRAMS = 500;
-const DEFAULT_SLAB_GRAMS = 250;
-
-function getGstRateForItem(item) {
-  const cat = String(item.category_slug || item.category_name || '').toLowerCase();
-  if (cat.includes('home') || cat.includes('decor') || cat.includes('brass')) {
-    return 0.12; // 12% GST for home decoration / brassware
-  }
-  return 0.05; // 5% GST for apparel (Kanha poshak & kids dresses)
-}
+import { useState, useEffect, useCallback } from 'react';
+import { apiRequest } from '../api';
+import { buildCustomerHeaders } from '../storage';
 
 export default function CartDrawer({
   isOpen,
   onClose,
   cart,
+  testUserId,
   onUpdateQty,
-  onProceedCheckout
+  onProceedCheckout,
+  isLoggedIn = false,
+  onOpenLogin
 }) {
   const [billingExpanded, setBillingExpanded] = useState(true);
-
-  if (!isOpen) return null;
+  const [showLoginPrompt, setShowLoginPrompt] = useState(false);
+  const [billing, setBilling] = useState(null);
+  const [loadingBilling, setLoadingBilling] = useState(false);
 
   const items = cart?.items || [];
-  const subtotal = Number(cart?.subtotal || 0);
+  const fetchServerBilling = useCallback(async () => {
+    if (!items.length) {
+      setBilling({
+        subtotal: 0,
+        gstAmount: 0,
+        totalWeightGrams: 0,
+        shippingAmount: 0,
+        grandTotal: 0,
+        remainingForFreeShipping: 0
+      });
+      return;
+    }
+    setLoadingBilling(true);
+    try {
+      const headers = buildCustomerHeaders(testUserId);
+      let res;
+      try {
+        res = await apiRequest('/billing/summary', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ items })
+        });
+      } catch (_) {
+        res = await apiRequest('/billing/summary', { headers });
+      }
+      const data = res?.data || res;
+      if (data && (Number(data.subtotal) > 0 || Number(data.grandTotal) > 0 || !items.length)) {
+        setBilling(data);
+      } else if (cart?.billing) {
+        setBilling(cart.billing);
+      } else {
+        setBilling(data);
+      }
+    } catch (_) {
+      setBilling(cart?.billing || null);
+    } finally {
+      setLoadingBilling(false);
+    }
+  }, [items, testUserId, cart?.billing]);
 
-  const gstAmount = items.reduce((sum, item) => {
-    const lineTotal = Number(
-      item.line_total || Number(item.unit_price || 0) * Number(item.quantity || 1)
-    );
-    return sum + lineTotal * getGstRateForItem(item);
-  }, 0);
+  useEffect(() => {
+    if (isOpen) {
+      fetchServerBilling();
+    }
+  }, [isOpen, fetchServerBilling]);
 
-  const totalWeightGrams = items.reduce((sum, item) => {
-    const perUnitWeight = Number(item.weight_grams || DEFAULT_SLAB_GRAMS);
-    return sum + perUnitWeight * Number(item.quantity || 1);
-  }, 0);
+  if (!isOpen) return null;
+  const subtotal = Number(billing?.subtotal ?? cart?.subtotal ?? 0);
+  const gstAmount = Number(billing?.gstAmount ?? 0);
+  const totalWeightGrams = Number(billing?.totalWeightGrams ?? 0);
+  const shippingAmount = Number(billing?.shippingAmount ?? 0);
+  const grandTotal = Number(billing?.grandTotal ?? subtotal);
+  const remainingForFreeShipping = Number(billing?.remainingForFreeShipping ?? 0);
 
-  const shippingAmount =
-    items.length === 0
-      ? 0
-      : subtotal >= FREE_SHIPPING_THRESHOLD
-      ? 0
-      : Math.max(1, Math.ceil(totalWeightGrams / SHIPPING_SLAB_GRAMS)) * SHIPPING_SLAB_RATE;
+  function handleCheckoutClick() {
+    if (!isLoggedIn) {
+      setShowLoginPrompt(true);
+      return;
+    }
+    setShowLoginPrompt(false);
+    if (onProceedCheckout) {
+      onProceedCheckout(billing);
+    }
+  }
 
-  const grandTotal = subtotal + gstAmount + shippingAmount;
-  const remainingForFreeShipping = Math.max(0, FREE_SHIPPING_THRESHOLD - subtotal);
+  function handleContinueToLogin() {
+    setShowLoginPrompt(false);
+    if (onClose) onClose();
+    if (onOpenLogin) {
+      onOpenLogin({ redirectTo: 'checkout' });
+    }
+  }
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
@@ -55,7 +97,7 @@ export default function CartDrawer({
         <div className="drawer-head official-drawer-head">
           <div>
             <span className="drawer-eyebrow">Subh Collection · Order Summary</span>
-            <h3>Shopping Bag ({cart.totalQty || 0})</h3>
+            <h3>Shopping Bag ({cart.total_items || 0})</h3>
           </div>
           <button type="button" className="close-x" onClick={onClose} aria-label="Close cart">
             ×
@@ -82,19 +124,19 @@ export default function CartDrawer({
               </div>
             )}
 
-            {/* Expands taller when billing is folded up */}
             <div
               className={`cart-items-list ${!billingExpanded ? 'cart-items-expanded' : ''}`}
             >
               {items.map((item) => {
-                const ratePct = Math.round(getGstRateForItem(item) * 100);
+                const ratePct =
+                  item.gst_percent !== undefined ? `${item.gst_percent}%` : 'DB Rate';
                 return (
                   <div key={item.variant_id} className="cart-row official-cart-row">
                     <div className="cart-item-main">
                       <strong>{item.product_title}</strong>
                       <div className="sub-meta">
                         {item.variant_label} · ₹{Number(item.unit_price).toFixed(0)} each ·{' '}
-                        <span>GST {ratePct}%</span>
+                        <span>GST {ratePct}</span>
                       </div>
                       <div className="qty-controls">
                         <button
@@ -126,7 +168,6 @@ export default function CartDrawer({
               })}
             </div>
 
-            {/* Foldable Billing & Tax Statement */}
             <div className="drawer-foot official-billing-box">
               <button
                 type="button"
@@ -136,7 +177,7 @@ export default function CartDrawer({
               >
                 <span className="billing-title">Billing Details</span>
                 <span className="billing-toggle-meta">
-                  <span>₹{grandTotal.toFixed(2)}</span>
+                  <span>{loadingBilling ? '...' : `₹${grandTotal.toFixed(2)}`}</span>
                   <span className={`fold-chevron ${billingExpanded ? 'open' : ''}`}>▾</span>
                 </span>
               </button>
@@ -149,14 +190,13 @@ export default function CartDrawer({
                   </div>
 
                   <div className="billing-row">
-                    <span>Estimated GST (CGST + SGST)</span>
+                    <span>GST (CGST + SGST)</span>
                     <span>₹{gstAmount.toFixed(2)}</span>
                   </div>
 
                   <div className="billing-row">
                     <span>
-                      Shipping{' '}
-                      <small className="sub-meta">({totalWeightGrams}g est.)</small>
+                      Shipping <small className="sub-meta">({totalWeightGrams}g)</small>
                     </span>
                     <span className={shippingAmount === 0 ? 'free-text' : ''}>
                       {shippingAmount === 0 ? 'FREE' : `₹${shippingAmount.toFixed(2)}`}
@@ -169,18 +209,56 @@ export default function CartDrawer({
 
               <div className="billing-total-row">
                 <span>Total Payable</span>
-                <strong>₹{grandTotal.toFixed(2)}</strong>
+                <strong>{loadingBilling ? '...' : `₹${grandTotal.toFixed(2)}`}</strong>
               </div>
 
               <button
                 type="button"
                 className="primary-btn full checkout-cta"
-                onClick={onProceedCheckout}
+                disabled={loadingBilling}
+                onClick={handleCheckoutClick}
               >
                 Proceed to Checkout · ₹{grandTotal.toFixed(0)}
               </button>
             </div>
           </>
+        )}
+
+        {showLoginPrompt && (
+          <div className="modal-backdrop" onClick={() => setShowLoginPrompt(false)}>
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="close-x"
+                onClick={() => setShowLoginPrompt(false)}
+                aria-label="Close login prompt"
+              >
+                ×
+              </button>
+              <span className="cat-label">Sign In Required</span>
+              <h2>Sign in to continue checkout</h2>
+              <p className="desc">
+                Your shopping bag items are saved. Please sign in to your Subh Collection account
+                to confirm your delivery address and proceed to payment.
+              </p>
+              <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => setShowLoginPrompt(false)}
+                >
+                  Stay in Bag
+                </button>
+                <button
+                  type="button"
+                  className="primary-btn full"
+                  onClick={handleContinueToLogin}
+                >
+                  Continue to Login
+                </button>
+              </div>
+            </div>
+          </div>
         )}
       </aside>
     </div>

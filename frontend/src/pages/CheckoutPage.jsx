@@ -1,23 +1,55 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { apiRequest } from '../api';
 import { buildCustomerHeaders } from '../storage';
-import DummyPaymentModal from '../components/DummyPaymentModal';
-
-const FREE_SHIPPING_THRESHOLD = 999;
-const SHIPPING_SLAB_RATE = 60;
-const SHIPPING_SLAB_GRAMS = 500;
-const DEFAULT_SLAB_GRAMS = 250;
-
-function getGstRateForItem(item) {
-  const cat = String(item.category_slug || item.category_name || '').toLowerCase();
-  if (cat.includes('home') || cat.includes('decor') || cat.includes('brass')) {
-    return 0.12;
-  }
-  return 0.05;
-}
 
 function formatFullAddress(addr) {
   return `${addr.line1}${addr.line2 ? ', ' + addr.line2 : ''}, ${addr.city}, ${addr.state} - ${addr.pincode}`;
+}
+
+function parseAddressStringToFields(addrStr, fallbackName = '', fallbackPhone = '') {
+  if (!addrStr || typeof addrStr !== 'string') return null;
+  const parts = addrStr
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 3) return null;
+
+  const line1 = parts[0] || '';
+  const line2 = parts.length >= 4 ? parts[1] : '';
+  const city = parts.length >= 4 ? parts[2] : parts[1] || '';
+  const statePinPart = parts[parts.length - 1] || '';
+  const pinMatch = statePinPart.match(/(\d{6})/);
+  const pincode = pinMatch ? pinMatch[1] : '';
+  const state = statePinPart.replace(/-?\s*\d{6}/, '').trim() || 'Uttar Pradesh';
+
+  return {
+    full_name: fallbackName,
+    phone: fallbackPhone,
+    line1,
+    line2,
+    city,
+    state,
+    pincode
+  };
+}
+
+function submitPayUForm(action, params) {
+  const form = document.createElement('form');
+  form.method = 'POST';
+  form.action = action;
+  form.style.display = 'none';
+
+  Object.entries(params || {}).forEach(([k, v]) => {
+    if (v === undefined || v === null) return;
+    const input = document.createElement('input');
+    input.type = 'hidden';
+    input.name = k;
+    input.value = String(v);
+    form.appendChild(input);
+  });
+
+  document.body.appendChild(form);
+  form.submit();
 }
 
 export default function CheckoutPage({
@@ -25,70 +57,208 @@ export default function CheckoutPage({
   testUserId,
   currentUser,
   onBackToShop,
-  onCartUpdated,
-  onOrderCompleted
+  onCartUpdated
 }) {
-  const [profile, setProfile] = useState(currentUser || null);
-  const [savedAddresses, setSavedAddresses] = useState([]);
-  const [selectedAddressId, setSelectedAddressId] = useState(null);
-  const [useNewAddress, setUseNewAddress] = useState(false);
-  const [saveNewAddressToBook, setSaveNewAddressToBook] = useState(true);
-
   const [loadingDetails, setLoadingDetails] = useState(true);
+  const [loadingBilling, setLoadingBilling] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [pendingPayment, setPendingPayment] = useState(null);
+  const [billing, setBilling] = useState(null);
+  const [pendingOrder, setPendingOrder] = useState(null);
+
+  const [savedPrimaryAddr, setSavedPrimaryAddr] = useState(null);
+  const [addressSourceLabel, setAddressSourceLabel] = useState('Default Delivery Address');
+  const [defaultAddressId, setDefaultAddressId] = useState(null);
+  const [useAnotherAddress, setUseAnotherAddress] = useState(false);
+
+  const unlockTimerRef = useRef(null);
 
   const [contact, setContact] = useState({
-    full_name: currentUser?.full_name || '',
-    phone: currentUser?.phone || '',
+    full_name: currentUser?.full_name || currentUser?.name || '',
+    phone: currentUser?.phone || currentUser?.mobile || '',
     email: currentUser?.email || ''
   });
 
-  const [newAddr, setNewAddr] = useState({
-    full_name: currentUser?.full_name || '',
-    phone: currentUser?.phone || '',
+  const [newDeliveryAddr, setNewDeliveryAddr] = useState({
+    full_name: currentUser?.full_name || currentUser?.name || '',
+    phone: currentUser?.phone || currentUser?.mobile || '',
     line1: '',
     line2: '',
     city: '',
-    state: '',
+    state: 'Uttar Pradesh',
     pincode: ''
   });
 
-  const loadCustomerCheckoutData = useCallback(async () => {
+  const items = cart?.items || [];
+
+  const cartItemsKey = items
+    .map((i) => `${i.variant_id}:${i.quantity}:${i.line_total ?? i.unit_price}`)
+    .join('|');
+
+  const clearUnlockTimer = useCallback(() => {
+    if (unlockTimerRef.current) {
+      window.clearTimeout(unlockTimerRef.current);
+      unlockTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    setSubmitting(false);
+    function handlePageShow() {
+      clearUnlockTimer();
+      setSubmitting(false);
+    }
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      clearUnlockTimer();
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [clearUnlockTimer]);
+
+  const loadServerBilling = useCallback(async () => {
+    if (!items.length) {
+      setBilling({
+        subtotal: 0,
+        gstAmount: 0,
+        totalWeightGrams: 0,
+        shippingAmount: 0,
+        grandTotal: 0
+      });
+      setLoadingBilling(false);
+      return;
+    }
+
+    setLoadingBilling((prev) => (billing ? false : true));
+    try {
+      const headers = buildCustomerHeaders(testUserId);
+      let res;
+      try {
+        res = await apiRequest('/billing/summary', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ items })
+        });
+      } catch (_) {
+        res = await apiRequest('/billing/summary', { headers });
+      }
+      const nextBilling = res?.data || res;
+      if (nextBilling) {
+        setBilling((prev) => {
+          const prevStr = JSON.stringify(prev);
+          const nextStr = JSON.stringify(nextBilling);
+          return prevStr === nextStr ? prev : nextBilling;
+        });
+      }
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setLoadingBilling(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cartItemsKey, testUserId]);
+
+  const loadCheckoutAddress = useCallback(async () => {
     setLoadingDetails(true);
     setErrorMsg('');
     try {
       const headers = buildCustomerHeaders(testUserId);
-      const [meRes, addrRes] = await Promise.allSettled([
+      const [meRes, addrRes, ordersRes] = await Promise.allSettled([
         apiRequest('/auth/me', { headers }),
-        apiRequest('/addresses', { headers })
+        apiRequest('/addresses', { headers }),
+        apiRequest('/orders/my', { headers })
       ]);
 
       const fetchedUser = meRes.status === 'fulfilled' ? meRes.value : currentUser;
+      const resolvedName = fetchedUser?.full_name || fetchedUser?.name || '';
+      const resolvedPhone = fetchedUser?.phone || fetchedUser?.mobile || '';
+      const resolvedEmail = fetchedUser?.email || '';
+
       if (fetchedUser) {
-        setProfile(fetchedUser);
         setContact({
-          full_name: fetchedUser.full_name || '',
-          phone: fetchedUser.phone || '',
-          email: fetchedUser.email || ''
+          full_name: resolvedName,
+          phone: resolvedPhone,
+          email: resolvedEmail
         });
-        setNewAddr((prev) => ({
+        setNewDeliveryAddr((prev) => ({
           ...prev,
-          full_name: prev.full_name || fetchedUser.full_name || '',
-          phone: prev.phone || fetchedUser.phone || ''
+          full_name: prev.full_name || resolvedName,
+          phone: prev.phone || resolvedPhone
         }));
       }
 
-      const list = addrRes.status === 'fulfilled' && Array.isArray(addrRes.value) ? addrRes.value : [];
-      setSavedAddresses(list);
+      const addrList =
+        addrRes.status === 'fulfilled' && Array.isArray(addrRes.value) ? addrRes.value : [];
+      const defaultSavedAddr =
+        addrList.find((a) => Number(a.is_default) === 1) || addrList[0] || null;
 
-      if (list.length > 0) {
-        const defaultAddr = list.find((a) => Number(a.is_default) === 1) || list[0];
-        setSelectedAddressId(defaultAddr.id);
-        setUseNewAddress(false);
+      if (defaultSavedAddr?.id) {
+        setDefaultAddressId(defaultSavedAddr.id);
+      }
+
+      const fallbackDefault =
+        defaultSavedAddr && defaultSavedAddr.line1
+          ? {
+              full_name: defaultSavedAddr.full_name || resolvedName,
+              phone: defaultSavedAddr.phone || resolvedPhone,
+              line1: defaultSavedAddr.line1 || '',
+              line2: defaultSavedAddr.line2 || '',
+              city: defaultSavedAddr.city || '',
+              state: defaultSavedAddr.state || 'Uttar Pradesh',
+              pincode: defaultSavedAddr.pincode || ''
+            }
+          : fetchedUser?.address &&
+              typeof fetchedUser.address === 'object' &&
+              fetchedUser.address.line1
+            ? {
+                full_name: fetchedUser.address.full_name || resolvedName,
+                phone: fetchedUser.address.phone || resolvedPhone,
+                line1: fetchedUser.address.line1 || '',
+                line2: fetchedUser.address.line2 || '',
+                city: fetchedUser.address.city || '',
+                state: fetchedUser.address.state || 'Uttar Pradesh',
+                pincode: fetchedUser.address.pincode || ''
+              }
+            : null;
+
+      const ordersList =
+        ordersRes.status === 'fulfilled' && Array.isArray(ordersRes.value) ? ordersRes.value : [];
+      const latestOrder = ordersList[0] || null;
+
+      if (latestOrder) {
+        const lastObj =
+          latestOrder.shipping_address_obj &&
+          typeof latestOrder.shipping_address_obj === 'object' &&
+          latestOrder.shipping_address_obj.line1
+            ? latestOrder.shipping_address_obj
+            : parseAddressStringToFields(
+                latestOrder.shipping_address,
+                latestOrder.shipping_name || resolvedName,
+                latestOrder.shipping_phone || resolvedPhone
+              );
+
+        if (lastObj && lastObj.line1) {
+          setSavedPrimaryAddr({
+            full_name: lastObj.full_name || latestOrder.shipping_name || resolvedName,
+            phone: lastObj.phone || latestOrder.shipping_phone || resolvedPhone,
+            line1: lastObj.line1 || '',
+            line2: lastObj.line2 || '',
+            city: lastObj.city || '',
+            state: lastObj.state || 'Uttar Pradesh',
+            pincode: lastObj.pincode || ''
+          });
+          setAddressSourceLabel('Last Delivery Address');
+          setUseAnotherAddress(false);
+          return;
+        }
+      }
+
+      if (fallbackDefault && fallbackDefault.line1) {
+        setSavedPrimaryAddr(fallbackDefault);
+        setAddressSourceLabel('Default Delivery Address');
+        setUseAnotherAddress(false);
       } else {
-        setUseNewAddress(true);
+        setSavedPrimaryAddr(null);
+        setUseAnotherAddress(true);
       }
     } catch (err) {
       setErrorMsg(err.message);
@@ -98,111 +268,161 @@ export default function CheckoutPage({
   }, [testUserId, currentUser]);
 
   useEffect(() => {
-    loadCustomerCheckoutData();
-  }, [loadCustomerCheckoutData]);
+    loadCheckoutAddress();
+  }, [loadCheckoutAddress]);
 
-  const items = cart?.items || [];
-  const subtotal = Number(cart?.subtotal || 0);
+  useEffect(() => {
+    loadServerBilling();
+  }, [loadServerBilling]);
 
-  const gstAmount = items.reduce((sum, item) => {
-    const lineTotal = Number(
-      item.line_total || Number(item.unit_price || 0) * Number(item.quantity || 1)
-    );
-    return sum + lineTotal * getGstRateForItem(item);
-  }, 0);
+  useEffect(() => {
+    let cancelled = false;
+    async function syncCartFromServer() {
+      try {
+        const headers = buildCustomerHeaders(testUserId);
+        const cartRes = await apiRequest('/cart', { headers });
+        const latestCart = cartRes?.data || cartRes;
+        if (!cancelled && latestCart && Array.isArray(latestCart.items) && onCartUpdated) {
+          onCartUpdated(latestCart, { openDrawer: false });
+        }
+      } catch (_) {
+        // Keep current cart state if /cart is unavailable
+      }
+    }
+    syncCartFromServer();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [testUserId]);
 
-  const totalWeightGrams = items.reduce((sum, item) => {
-    const perUnitWeight = Number(item.weight_grams || DEFAULT_SLAB_GRAMS);
-    return sum + perUnitWeight * Number(item.quantity || 1);
-  }, 0);
 
-  const shippingAmount =
-    items.length === 0
-      ? 0
-      : subtotal >= FREE_SHIPPING_THRESHOLD
-      ? 0
-      : Math.max(1, Math.ceil(totalWeightGrams / SHIPPING_SLAB_GRAMS)) * SHIPPING_SLAB_RATE;
 
-  const grandTotal = subtotal + gstAmount + shippingAmount;
+  const showBillingPlaceholder = billing === null && loadingBilling;
+  const subtotal = Number(billing?.subtotal ?? cart?.subtotal ?? 0);
+  const gstAmount = Number(billing?.gstAmount ?? 0);
+  const totalWeightGrams = Number(billing?.totalWeightGrams ?? 0);
+  const shippingAmount = Number(billing?.shippingAmount ?? 0);
+  const grandTotal = Number(billing?.grandTotal ?? subtotal);
 
   async function handlePlaceOrder(e) {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg('');
+    clearUnlockTimer();
 
     if (items.length === 0) {
       setErrorMsg('Your cart is empty. Add items before checking out.');
       return;
     }
 
-    let shippingPayload = null;
+    const activeAddr = !useAnotherAddress && savedPrimaryAddr ? savedPrimaryAddr : newDeliveryAddr;
 
-    if (!useNewAddress && savedAddresses.length > 0) {
-      const chosen = savedAddresses.find((a) => Number(a.id) === Number(selectedAddressId));
-      if (!chosen) {
-        setErrorMsg('Please select a delivery address.');
-        return;
-      }
-      shippingPayload = {
-        shipping_name: chosen.full_name || contact.full_name,
-        shipping_phone: chosen.phone || contact.phone,
-        shipping_address: formatFullAddress(chosen),
-        customer_email: contact.email
-      };
-    } else {
-      if (
-        !newAddr.full_name ||
-        !newAddr.phone ||
-        !newAddr.line1 ||
-        !newAddr.city ||
-        !newAddr.state ||
-        !newAddr.pincode
-      ) {
-        setErrorMsg('Please complete all required delivery address fields.');
-        return;
-      }
-      shippingPayload = {
-        shipping_name: newAddr.full_name.trim(),
-        shipping_phone: newAddr.phone.trim(),
-        shipping_address: formatFullAddress(newAddr),
-        customer_email: contact.email.trim()
-      };
+    if (
+      !activeAddr.full_name?.trim() ||
+      !activeAddr.phone?.trim() ||
+      !activeAddr.line1?.trim() ||
+      !activeAddr.city?.trim() ||
+      !activeAddr.state?.trim() ||
+      !activeAddr.pincode?.trim()
+    ) {
+      setErrorMsg('Please complete all required delivery address fields.');
+      return;
     }
+
+    const cleanAddr = {
+      full_name: activeAddr.full_name.trim(),
+      phone: activeAddr.phone.trim(),
+      line1: activeAddr.line1.trim(),
+      line2: (activeAddr.line2 || '').trim(),
+      city: activeAddr.city.trim(),
+      state: activeAddr.state.trim(),
+      pincode: activeAddr.pincode.trim()
+    };
+
+    const shippingPayload = {
+      shipping_name: cleanAddr.full_name,
+      shipping_phone: cleanAddr.phone,
+      shipping_address: formatFullAddress(cleanAddr),
+      shipping_address_json: cleanAddr,
+      customer_email: contact.email.trim(),
+      items
+    };
 
     setSubmitting(true);
     try {
       const headers = buildCustomerHeaders(testUserId);
 
-      if (useNewAddress && saveNewAddressToBook) {
-        try {
-          await apiRequest('/addresses', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              ...newAddr,
-              is_default: savedAddresses.length === 0
-            })
-          });
-        } catch (_) {
-          // Non-blocking if guest/unauthenticated
+      let orderId = pendingOrder?.id || null;
+      let orderNumber = pendingOrder?.orderNumber || null;
+
+      if (!orderId) {
+        if (useAnotherAddress) {
+          try {
+            if (defaultAddressId) {
+              await apiRequest(`/addresses/${defaultAddressId}`, {
+                method: 'PATCH',
+                headers,
+                body: JSON.stringify({ ...cleanAddr, is_default: true })
+              });
+            } else {
+              const createdAddr = await apiRequest('/addresses', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ ...cleanAddr, is_default: true })
+              });
+              if (createdAddr?.id) {
+                setDefaultAddressId(createdAddr.id);
+              }
+            }
+          } catch (_) {
+            // Non-blocking if guest/unauthenticated
+          }
         }
+
+        const orderRes = await apiRequest('/orders', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(shippingPayload)
+        });
+
+        const createdOrder = orderRes?.data || orderRes;
+        orderId = createdOrder?.id || createdOrder?.order_id;
+        orderNumber = createdOrder?.order_number || orderId;
+        if (!orderId) {
+          throw new Error('Order was created without a valid order ID.');
+        }
+        setPendingOrder({ id: orderId, orderNumber });
       }
 
-      const result = await apiRequest('/checkout', {
+      const finalOrderAmount = Number(grandTotal).toFixed(2);
+
+      const payuRes = await apiRequest('/payu/initiate', {
         method: 'POST',
         headers,
-        body: JSON.stringify(shippingPayload)
+        body: JSON.stringify({
+          order_id: orderId,
+          amount: finalOrderAmount,
+          firstname: cleanAddr.full_name,
+          email: contact.email.trim(),
+          phone: cleanAddr.phone,
+          productinfo: `Subh Collection Order #${orderNumber}`
+        })
       });
 
-      onCartUpdated({ items: [], totalQty: 0, subtotal: 0 }, { openDrawer: false });
-      setPendingPayment({
-        ...result,
-        subtotal: result.subtotal ?? subtotal,
-        shippingAmount: result.shippingAmount ?? shippingAmount,
-        totalAmount: result.totalAmount ?? grandTotal
-      });
+      const payuData = payuRes?.data || payuRes;
+      if (!payuData?.action || !payuData?.params) {
+        throw new Error('Failed to initialize PayU checkout parameters.');
+      }
+
+      unlockTimerRef.current = window.setTimeout(() => {
+        setSubmitting(false);
+      }, 6000);
+
+      submitPayUForm(payuData.action, payuData.params);
     } catch (err) {
+      clearUnlockTimer();
       setErrorMsg(err.message);
-    } finally {
       setSubmitting(false);
     }
   }
@@ -216,7 +436,7 @@ export default function CheckoutPage({
         <button type="button" className="ghost-btn" onClick={onBackToShop}>
           ← Continue Shopping
         </button>
-        <span className="sub-meta">Secure Checkout · Subh Collection</span>
+        <span className="sub-meta">Secure PayU Checkout · Subh Collection</span>
       </div>
 
       {errorMsg && (
@@ -225,7 +445,7 @@ export default function CheckoutPage({
         </div>
       )}
 
-      {items.length === 0 && !pendingPayment ? (
+      {items.length === 0 ? (
         <div className="profile-panel-card" style={{ textAlign: 'center', padding: '40px 20px' }}>
           <h2>Your Checkout Bag is Empty</h2>
           <p className="sub-meta" style={{ marginBottom: '16px' }}>
@@ -237,14 +457,12 @@ export default function CheckoutPage({
         </div>
       ) : (
         <form onSubmit={handlePlaceOrder} className="checkout-page-grid">
-          {/* LEFT COLUMN */}
           <div className="checkout-left-col">
-            {/* Step 1: Read-only Account & Receipt Details from DB */}
             <section className="checkout-step-card">
               <div className="step-head">
                 <span className="step-num">1</span>
                 <div>
-                  <h3>Account & Receipt Details</h3>
+                  <h3>Account &amp; Receipt Details</h3>
                   <p className="sub-meta">Fetched from your profile record</p>
                 </div>
               </div>
@@ -269,73 +487,56 @@ export default function CheckoutPage({
               )}
             </section>
 
-            {/* Step 2: Default Saved Address Pre-Selected + Add New Address Option */}
             <section className="checkout-step-card">
-              <div className="step-head" style={{ justifyContent: 'space-between' }}>
+              <div
+                className="step-head"
+                style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}
+              >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                   <span className="step-num">2</span>
                   <div>
                     <h3>Delivery Address</h3>
                     <p className="sub-meta">
-                      {!useNewAddress && savedAddresses.length > 0
-                        ? 'Default saved address pre-selected for delivery'
-                        : 'Enter a new delivery address'}
+                      {!useAnotherAddress && savedPrimaryAddr
+                        ? addressSourceLabel
+                        : 'Enter another delivery address'}
                     </p>
                   </div>
                 </div>
 
-                {savedAddresses.length > 0 && (
+                {savedPrimaryAddr && (
                   <button
                     type="button"
                     className="ghost-btn"
-                    onClick={() => setUseNewAddress((prev) => !prev)}
+                    onClick={() => setUseAnotherAddress((prev) => !prev)}
                   >
-                    {useNewAddress ? '← Back to Saved Addresses' : '+ Add New Address'}
+                    {useAnotherAddress ? `← Use ${addressSourceLabel}` : '+ Use Another Address'}
                   </button>
                 )}
               </div>
 
-              {!useNewAddress && savedAddresses.length > 0 ? (
-                <div className="checkout-addr-grid">
-                  {savedAddresses.map((addr) => {
-                    const isSelected = Number(selectedAddressId) === Number(addr.id);
-                    return (
-                      <div
-                        key={addr.id}
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => setSelectedAddressId(addr.id)}
-                        onKeyDown={(e) => e.key === 'Enter' && setSelectedAddressId(addr.id)}
-                        className={`checkout-addr-card ${isSelected ? 'selected' : ''}`}
-                      >
-                        <div className="checkout-addr-top">
-                          <label className="radio-label">
-                            <input
-                              type="radio"
-                              name="delivery_address"
-                              checked={isSelected}
-                              onChange={() => setSelectedAddressId(addr.id)}
-                            />
-                            <strong>{addr.full_name}</strong>
-                            {Number(addr.is_default) === 1 && (
-                              <span className="default-badge">DEFAULT</span>
-                            )}
-                          </label>
-                          <span className="sub-meta">{addr.phone}</span>
-                        </div>
+              {loadingDetails ? (
+                <p className="status-text">Loading delivery address...</p>
+              ) : !useAnotherAddress && savedPrimaryAddr ? (
+                <div className="checkout-addr-card selected" style={{ cursor: 'default' }}>
+                  <div className="checkout-addr-top">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <strong>{savedPrimaryAddr.full_name}</strong>
+                      <span className="default-badge">
+                        {addressSourceLabel === 'Last Delivery Address' ? 'LAST USED' : 'DEFAULT'}
+                      </span>
+                    </div>
+                    <span className="sub-meta">{savedPrimaryAddr.phone}</span>
+                  </div>
 
-                        <p className="address-text">
-                          {addr.line1}
-                          {addr.line2 ? `, ${addr.line2}` : ''}, {addr.city}, {addr.state} -{' '}
-                          <strong>{addr.pincode}</strong>
-                        </p>
+                  <p className="address-text">
+                    {savedPrimaryAddr.line1}
+                    {savedPrimaryAddr.line2 ? `, ${savedPrimaryAddr.line2}` : ''},{' '}
+                    {savedPrimaryAddr.city}, {savedPrimaryAddr.state} -{' '}
+                    <strong>{savedPrimaryAddr.pincode}</strong>
+                  </p>
 
-                        {isSelected && (
-                          <div className="deliver-here-tag">✓ Selected Delivery Address</div>
-                        )}
-                      </div>
-                    );
-                  })}
+                  <div className="deliver-here-tag">✓ Delivering to this address</div>
                 </div>
               ) : (
                 <div className="address-form-box" style={{ marginBottom: 0 }}>
@@ -344,18 +545,22 @@ export default function CheckoutPage({
                       Recipient Full Name
                       <input
                         type="text"
-                        required={useNewAddress}
-                        value={newAddr.full_name}
-                        onChange={(e) => setNewAddr({ ...newAddr, full_name: e.target.value })}
+                        required
+                        value={newDeliveryAddr.full_name}
+                        onChange={(e) =>
+                          setNewDeliveryAddr({ ...newDeliveryAddr, full_name: e.target.value })
+                        }
                       />
                     </label>
                     <label>
                       Recipient Mobile Number
                       <input
                         type="tel"
-                        required={useNewAddress}
-                        value={newAddr.phone}
-                        onChange={(e) => setNewAddr({ ...newAddr, phone: e.target.value })}
+                        required
+                        value={newDeliveryAddr.phone}
+                        onChange={(e) =>
+                          setNewDeliveryAddr({ ...newDeliveryAddr, phone: e.target.value })
+                        }
                       />
                     </label>
                   </div>
@@ -365,17 +570,21 @@ export default function CheckoutPage({
                       House / Building / Street
                       <input
                         type="text"
-                        required={useNewAddress}
-                        value={newAddr.line1}
-                        onChange={(e) => setNewAddr({ ...newAddr, line1: e.target.value })}
+                        required
+                        value={newDeliveryAddr.line1}
+                        onChange={(e) =>
+                          setNewDeliveryAddr({ ...newDeliveryAddr, line1: e.target.value })
+                        }
                       />
                     </label>
                     <label>
                       Landmark / Area (Optional)
                       <input
                         type="text"
-                        value={newAddr.line2}
-                        onChange={(e) => setNewAddr({ ...newAddr, line2: e.target.value })}
+                        value={newDeliveryAddr.line2}
+                        onChange={(e) =>
+                          setNewDeliveryAddr({ ...newDeliveryAddr, line2: e.target.value })
+                        }
                       />
                     </label>
                   </div>
@@ -385,18 +594,22 @@ export default function CheckoutPage({
                       City / District
                       <input
                         type="text"
-                        required={useNewAddress}
-                        value={newAddr.city}
-                        onChange={(e) => setNewAddr({ ...newAddr, city: e.target.value })}
+                        required
+                        value={newDeliveryAddr.city}
+                        onChange={(e) =>
+                          setNewDeliveryAddr({ ...newDeliveryAddr, city: e.target.value })
+                        }
                       />
                     </label>
                     <label>
                       State
                       <input
                         type="text"
-                        required={useNewAddress}
-                        value={newAddr.state}
-                        onChange={(e) => setNewAddr({ ...newAddr, state: e.target.value })}
+                        required
+                        value={newDeliveryAddr.state}
+                        onChange={(e) =>
+                          setNewDeliveryAddr({ ...newDeliveryAddr, state: e.target.value })
+                        }
                       />
                     </label>
                     <label>
@@ -404,29 +617,19 @@ export default function CheckoutPage({
                       <input
                         type="text"
                         maxLength="6"
-                        required={useNewAddress}
-                        value={newAddr.pincode}
-                        onChange={(e) => setNewAddr({ ...newAddr, pincode: e.target.value })}
+                        required
+                        value={newDeliveryAddr.pincode}
+                        onChange={(e) =>
+                          setNewDeliveryAddr({ ...newDeliveryAddr, pincode: e.target.value })
+                        }
                       />
                     </label>
                   </div>
-
-                  {profile && (
-                    <label className="checkbox-inline">
-                      <input
-                        type="checkbox"
-                        checked={saveNewAddressToBook}
-                        onChange={(e) => setSaveNewAddressToBook(e.target.checked)}
-                      />
-                      Save this address to My Profile for future orders
-                    </label>
-                  )}
                 </div>
               )}
             </section>
           </div>
 
-          {/* RIGHT COLUMN: Order Summary & Tax Breakdown */}
           <aside className="checkout-summary-card">
             <span className="drawer-eyebrow">Price Details</span>
             <h3>Order Summary ({cart.totalQty || items.length} items)</h3>
@@ -447,12 +650,12 @@ export default function CheckoutPage({
 
             <div className="billing-row">
               <span>Item Subtotal</span>
-              <span>₹{subtotal.toFixed(2)}</span>
+              <span>{showBillingPlaceholder ? '...' : `₹${subtotal.toFixed(2)}`}</span>
             </div>
 
             <div className="billing-row">
-              <span>Estimated GST (CGST + SGST)</span>
-              <span>₹{gstAmount.toFixed(2)}</span>
+              <span>GST (CGST + SGST)</span>
+              <span>{showBillingPlaceholder ? '...' : `₹${gstAmount.toFixed(2)}`}</span>
             </div>
 
             <div className="billing-row">
@@ -460,7 +663,11 @@ export default function CheckoutPage({
                 Delivery Charges <small className="sub-meta">({totalWeightGrams}g)</small>
               </span>
               <span className={shippingAmount === 0 ? 'free-text' : ''}>
-                {shippingAmount === 0 ? 'FREE' : `₹${shippingAmount.toFixed(2)}`}
+                {showBillingPlaceholder
+                  ? '...'
+                  : shippingAmount === 0
+                  ? 'FREE'
+                  : `₹${shippingAmount.toFixed(2)}`}
               </span>
             </div>
 
@@ -468,37 +675,25 @@ export default function CheckoutPage({
 
             <div className="billing-total-row">
               <span>Amount Payable</span>
-              <strong>₹{grandTotal.toFixed(2)}</strong>
+              <strong>{showBillingPlaceholder ? '...' : `₹${grandTotal.toFixed(2)}`}</strong>
             </div>
 
             <button
               type="submit"
               className="primary-btn full checkout-cta"
-              disabled={submitting || loadingDetails}
+              disabled={submitting || loadingDetails || billing === null}
             >
               {submitting
-                ? 'Locking Stock & Creating Order...'
-                : `Proceed to Pay · ₹${grandTotal.toFixed(2)}`}
+                ? 'Redirecting to PayU...'
+                : `Pay with PayU · ₹${grandTotal.toFixed(2)}`}
             </button>
 
             <p className="shipping-hint" style={{ marginTop: '10px', textAlign: 'center' }}>
-              Safe & atomic inventory lock · Instant order tracking
+              UPI, Cards &amp; NetBanking via PayU India · Instant order tracking
             </p>
           </aside>
         </form>
       )}
-
-      <DummyPaymentModal
-        pendingPayment={pendingPayment}
-        onClose={() => {
-          setPendingPayment(null);
-          onBackToShop();
-        }}
-        onVerified={(verified) => {
-          setPendingPayment(null);
-          if (onOrderCompleted) onOrderCompleted(verified);
-        }}
-      />
     </main>
   );
 }

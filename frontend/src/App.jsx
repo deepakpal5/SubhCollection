@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { apiRequest } from './api';
-import { buildCustomerHeaders, safeReadStorage, safeReadUser, safeWriteStorage } from './storage';
+import { buildCustomerHeaders, safeReadStorage, safeReadUser } from './storage';
 import Header from './components/Header';
 import CartDrawer from './components/CartDrawer';
 import AuthModal from './components/AuthModal';
@@ -23,6 +23,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [currentUser, setCurrentUser] = useState(() => safeReadUser());
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [pendingCheckout, setPendingCheckout] = useState(false);
 
   const [cart, setCart] = useState({ items: [], totalQty: 0, subtotal: 0 });
   const [cartOpen, setCartOpen] = useState(false);
@@ -71,17 +72,28 @@ export default function App() {
     }
   }
 
-function handleLogout() {
-  localStorage.removeItem('subh_token');
-  localStorage.removeItem('subh_user');
-  sessionStorage.removeItem('subh_token');
-  sessionStorage.removeItem('subh_user');
-  setCurrentUser(null);
-  setPage('shop');
-}
+  function handleLogout() {
+    localStorage.removeItem('subh_token');
+    localStorage.removeItem('subh_user');
+    sessionStorage.removeItem('subh_token');
+    sessionStorage.removeItem('subh_user');
+    setCurrentUser(null);
+    setPendingCheckout(false);
+    navigateTo('shop');
+  }
+
   function navigateTo(pageKey) {
     setActivePage(pageKey);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function handleBuyNowFromDetail() {
+    if (!currentUser) {
+      setPendingCheckout(true);
+      setAuthModalOpen(true);
+      return;
+    }
+    navigateTo('checkout');
   }
 
   return (
@@ -93,7 +105,10 @@ function handleLogout() {
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         currentUser={currentUser}
-        onOpenAuth={() => setAuthModalOpen(true)}
+        onOpenAuth={() => {
+          setPendingCheckout(false);
+          setAuthModalOpen(true);
+        }}
         cart={cart}
         onOpenCart={() => setCartOpen(true)}
         testUserId={testUserId}
@@ -137,7 +152,7 @@ function handleLogout() {
           testUserId={testUserId}
           onBack={() => navigateTo('shop')}
           onCartUpdated={handleCartUpdated}
-          onBuyNow={() => navigateTo('checkout')}
+          onBuyNow={handleBuyNowFromDetail}
         />
       )}
 
@@ -163,13 +178,16 @@ function handleLogout() {
           testUserId={testUserId}
           currentUser={currentUser}
           onUserUpdated={(updated) => setCurrentUser(updated)}
-          onOpenAuth={() => setAuthModalOpen(true)}
+          onOpenAuth={() => {
+            setPendingCheckout(false);
+            setAuthModalOpen(true);
+          }}
           onLogout={handleLogout}
           onNavigate={navigateTo}
         />
       )}
 
-      {activePage === 'admin' && currentUser?.role === 'admin' && (
+      {activePage === 'admin' && String(currentUser?.role || '').toLowerCase() === 'admin' && (
         <AdminPage currentUser={currentUser} />
       )}
 
@@ -190,6 +208,11 @@ function handleLogout() {
         onClose={() => setCartOpen(false)}
         cart={cart}
         onUpdateQty={handleUpdateCartQty}
+        isLoggedIn={Boolean(currentUser)}
+        onOpenLogin={() => {
+          setPendingCheckout(true);
+          setAuthModalOpen(true);
+        }}
         onProceedCheckout={() => {
           setCartOpen(false);
           navigateTo('checkout');
@@ -198,10 +221,18 @@ function handleLogout() {
 
       <AuthModal
         isOpen={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
+        onClose={() => {
+          setAuthModalOpen(false);
+          setPendingCheckout(false);
+        }}
         onAuthenticated={(user) => {
           setCurrentUser(user);
+          setAuthModalOpen(false);
           loadCart();
+          if (pendingCheckout) {
+            setPendingCheckout(false);
+            navigateTo('checkout');
+          }
         }}
       />
     </div>

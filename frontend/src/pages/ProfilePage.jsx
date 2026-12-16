@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { apiRequest } from '../api';
 import { buildCustomerHeaders, safeWriteStorage } from '../storage';
 
@@ -20,6 +20,10 @@ function getStepIndex(status) {
   return idx === -1 ? 0 : idx;
 }
 
+function resolveAvatarUrl(user) {
+  return user?.photourl || user?.photoUrl || user?.avatar_url || '';
+}
+
 export default function ProfilePage({
   testUserId,
   currentUser,
@@ -30,6 +34,7 @@ export default function ProfilePage({
   initialSection = 'orders'
 }) {
   const isAuthenticated = Boolean(currentUser);
+  const dpInputRef = useRef(null);
 
   const [section, setSection] = useState(initialSection);
   const [profile, setProfile] = useState(isAuthenticated ? currentUser : null);
@@ -50,12 +55,12 @@ export default function ProfilePage({
   const [editingInfo, setEditingInfo] = useState(false);
   const [infoForm, setInfoForm] = useState({ full_name: '', phone: '' });
   const [pwdForm, setPwdForm] = useState({ current_password: '', new_password: '' });
+  const [uploadingDp, setUploadingDp] = useState(false);
 
   useEffect(() => {
     setSection(initialSection);
   }, [initialSection]);
 
-  // Clear all private data immediately when logged out
   useEffect(() => {
     if (!isAuthenticated) {
       setProfile(null);
@@ -71,8 +76,8 @@ export default function ProfilePage({
     } else {
       setProfile(currentUser);
       setInfoForm({
-        full_name: currentUser?.full_name || '',
-        phone: currentUser?.phone || ''
+        full_name: currentUser?.full_name || currentUser?.name || '',
+        phone: currentUser?.phone || currentUser?.mobile || ''
       });
     }
   }, [isAuthenticated, currentUser]);
@@ -84,7 +89,10 @@ export default function ProfilePage({
         headers: buildCustomerHeaders(testUserId)
       });
       setProfile(data);
-      setInfoForm({ full_name: data.full_name || '', phone: data.phone || '' });
+      setInfoForm({
+        full_name: data.full_name || data.name || '',
+        phone: data.phone || data.mobile || ''
+      });
     } catch (err) {
       console.error('Profile load:', err.message);
     }
@@ -101,7 +109,7 @@ export default function ProfilePage({
       const data = await apiRequest('/orders/my', {
         headers: buildCustomerHeaders(testUserId)
       });
-      setOrders(data);
+      setOrders(Array.isArray(data) ? data : []);
     } catch (err) {
       setBannerError(err.message);
     } finally {
@@ -120,7 +128,7 @@ export default function ProfilePage({
       const data = await apiRequest('/addresses', {
         headers: buildCustomerHeaders(testUserId)
       });
-      setAddresses(data);
+      setAddresses(Array.isArray(data) ? data : []);
     } catch (err) {
       setBannerError(err.message);
     } finally {
@@ -159,12 +167,96 @@ export default function ProfilePage({
     if (onLogout) onLogout();
   }
 
+  function triggerDpPicker() {
+    if (!uploadingDp && dpInputRef.current) {
+      dpInputRef.current.click();
+    }
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('Could not read selected image file.'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function handleDpFileChange(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      setBannerError('Please select a valid image file (JPG, PNG, or WebP).');
+      return;
+    }
+
+    if (file.size > 2 * 1024 * 1024) {
+      setBannerError('Profile picture must be smaller than 2 MB.');
+      return;
+    }
+
+    setUploadingDp(true);
+    setBannerError('');
+    setBannerSuccess('');
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const headers = buildCustomerHeaders(testUserId);
+      let updatedUser = {
+        ...profile,
+        photourl: dataUrl,
+        avatar_url: dataUrl
+      };
+
+      try {
+        const res = await apiRequest('/auth/profile', {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ photourl: dataUrl, avatar_url: dataUrl })
+        });
+        if (res && typeof res === 'object' && (res.id || res.email)) {
+          updatedUser = { ...updatedUser, ...res, photourl: res.photourl || dataUrl };
+        }
+      } catch {
+        // Keep local preview & storage sync if backend profile route doesn't persist photourl yet
+      }
+
+      setProfile(updatedUser);
+      safeWriteStorage('subh_user', JSON.stringify(updatedUser));
+      if (onUserUpdated) onUserUpdated(updatedUser);
+      setBannerSuccess('Profile picture updated.');
+    } catch (err) {
+      setBannerError(err.message || 'Unable to update profile picture.');
+    } finally {
+      setUploadingDp(false);
+    }
+  }
+
+  function handleRemoveDp() {
+    const updatedUser = {
+      ...profile,
+      photourl: '',
+      avatar_url: ''
+    };
+    setProfile(updatedUser);
+    safeWriteStorage('subh_user', JSON.stringify(updatedUser));
+    if (onUserUpdated) onUserUpdated(updatedUser);
+    apiRequest('/auth/profile', {
+      method: 'PATCH',
+      headers: buildCustomerHeaders(testUserId),
+      body: JSON.stringify({ photourl: null, avatar_url: null })
+    }).catch(() => {});
+    setBannerSuccess('Profile picture removed.');
+  }
+
   function openAddAddress() {
     setEditingAddrId(null);
     setAddrForm({
       ...EMPTY_ADDRESS,
-      full_name: profile?.full_name || '',
-      phone: profile?.phone || ''
+      full_name: profile?.full_name || profile?.name || '',
+      phone: profile?.phone || profile?.mobile || ''
     });
     setShowAddrForm(true);
   }
@@ -273,9 +365,10 @@ export default function ProfilePage({
         headers: buildCustomerHeaders(testUserId),
         body: JSON.stringify(infoForm)
       });
-      setProfile(updated);
-      safeWriteStorage('subh_user', JSON.stringify(updated));
-      if (onUserUpdated) onUserUpdated(updated);
+      const merged = { ...profile, ...updated };
+      setProfile(merged);
+      safeWriteStorage('subh_user', JSON.stringify(merged));
+      if (onUserUpdated) onUserUpdated(merged);
       setEditingInfo(false);
       setBannerSuccess('Personal information updated.');
     } catch (err) {
@@ -303,7 +396,10 @@ export default function ProfilePage({
   if (!isAuthenticated) {
     return (
       <main className="catalog-main">
-        <div className="profile-panel-card" style={{ maxWidth: '520px', margin: '24px auto', textAlign: 'center' }}>
+        <div
+          className="profile-panel-card"
+          style={{ maxWidth: '520px', margin: '24px auto', textAlign: 'center' }}
+        >
           <span className="drawer-eyebrow">Subh Collection · Account</span>
           <h2 style={{ margin: '6px 0 8px' }}>You are signed out</h2>
           <p className="sub-meta" style={{ marginBottom: '18px' }}>
@@ -317,21 +413,54 @@ export default function ProfilePage({
     );
   }
 
+  const displayName = profile?.full_name || profile?.name || 'Subh Member';
+  const avatarUrl = resolveAvatarUrl(profile);
+  const isAdminUser = String(currentUser?.role || '').toLowerCase() === 'admin';
   const filteredOrders = orders.filter((o) =>
     orderFilter === 'all' ? true : o.order_status === orderFilter
   );
 
   return (
     <main className="catalog-main profile-layout">
+      <input
+        ref={dpInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        style={{ display: 'none' }}
+        onChange={handleDpFileChange}
+      />
+
       <aside className="profile-sidebar">
-        <div className="profile-hello-card">
-          <div className="avatar-circle">
-            {(profile?.full_name || 'S')[0].toUpperCase()}
+        <div className="profile-hello-card profile-hero-card">
+          <div className="dp-upload-wrap">
+            <button
+              type="button"
+              className="avatar-circle dp-avatar-btn"
+              onClick={triggerDpPicker}
+              title="Update Profile Picture"
+              aria-label="Update Profile Picture"
+            >
+              {avatarUrl ? (
+                <img src={avatarUrl} alt={displayName} className="dp-avatar-img" />
+              ) : (
+                displayName[0].toUpperCase()
+              )}
+              <span className="dp-camera-badge">{uploadingDp ? '…' : '✎'}</span>
+            </button>
           </div>
-          <div>
-            <span className="sub-meta">Official Account</span>
-            <strong className="hello-name">{profile?.full_name}</strong>
-            {profile?.email && <div className="sub-meta">{profile.email}</div>}
+
+          <div className="profile-identity-meta">
+            <span className="drawer-eyebrow">Subh Collection Member</span>
+            <strong className="hello-name">{displayName}</strong>
+            {profile?.email && <div className="email-text">{profile.email} </div>}
+            <button
+              type="button"
+              className="dp-text-btn"
+              onClick={triggerDpPicker}
+              disabled={uploadingDp}
+            >
+              {uploadingDp ? 'Uploading DP...' : avatarUrl ? 'Change Photo' : 'Upload Photo'}
+            </button>
           </div>
         </div>
 
@@ -363,7 +492,7 @@ export default function ProfilePage({
             <span>›</span>
           </button>
 
-          {currentUser?.role === 'admin' && (
+          {isAdminUser && (
             <button
               type="button"
               className="profile-nav-item admin-link"
@@ -645,7 +774,9 @@ export default function ProfilePage({
             {loadingAddresses ? (
               <p className="status-text">Loading saved addresses...</p>
             ) : addresses.length === 0 ? (
-              <p className="status-text">No saved addresses yet. Click "+ Add a New Address" above.</p>
+              <p className="status-text">
+                No saved addresses yet. Click &quot;+ Add a New Address&quot; above.
+              </p>
             ) : (
               <div className="address-list">
                 {addresses.map((addr) => (
@@ -713,6 +844,7 @@ export default function ProfilePage({
               )}
             </div>
 
+        
             <form onSubmit={handleSaveProfileInfo} className="admin-form">
               <div className="form-grid-2">
                 <label>
@@ -744,7 +876,7 @@ export default function ProfilePage({
                 </label>
                 <label>
                   Account Role
-                  <input type="text" disabled value={profile?.role || 'customer'} />
+                  <input type="text" disabled value={profile?.role || 'Customer'} />
                 </label>
               </div>
 
@@ -759,8 +891,8 @@ export default function ProfilePage({
                     onClick={() => {
                       setEditingInfo(false);
                       setInfoForm({
-                        full_name: profile?.full_name || '',
-                        phone: profile?.phone || ''
+                        full_name: profile?.full_name || profile?.name || '',
+                        phone: profile?.phone || profile?.mobile || ''
                       });
                     }}
                   >
