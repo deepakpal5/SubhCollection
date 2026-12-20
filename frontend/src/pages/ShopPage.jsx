@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { apiRequest } from '../api';
 import { buildCustomerHeaders } from '../storage';
-
+import Toast from '../components/Toast';
 function toValidNumber(val) {
   if (val === null || val === undefined || val === '') return null;
   const num = Number(val);
@@ -131,7 +131,10 @@ export default function ShopPage({
       onCartUpdated(updated, { openDrawer: true });
       setActiveProduct(null);
     } catch (err) {
-      alert(err.message);
+
+
+      Toast({ message: err.message, type: 'error', onClose: () => setErrorMsg('') });
+     
     }
   }
 

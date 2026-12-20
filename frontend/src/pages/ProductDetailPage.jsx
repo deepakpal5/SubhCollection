@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { apiRequest } from '../api';
 import { buildCustomerHeaders } from '../storage';
+import Toast from '../components/Toast';
 
 function toPositiveNumber(val) {
   if (val === null || val === undefined || val === '') return null;
@@ -62,17 +63,22 @@ export default function ProductDetailPage({
   const [selectedVariantId, setSelectedVariantId] = useState(null);
   const [qty, setQty] = useState(1);
   const [adding, setAdding] = useState(false);
+  const [toast, setToast] = useState(null);
 
   const [reviews, setReviews] = useState([]);
   const [ratingInput, setRatingInput] = useState(5);
   const [commentInput, setCommentInput] = useState('');
   const [submittingReview, setSubmittingReview] = useState(false);
 
+  const showToast = useCallback((message, type = 'success') => {
+    setToast({ message, type });
+  }, []);
+
   const loadReviews = useCallback(() => {
     if (!slug) return;
     apiRequest(`/products/${slug}/reviews`)
       .then((res) => setReviews(Array.isArray(res) ? res : res?.data || []))
-      .catch(() => {});
+      .catch(() => setReviews([]));
   }, [slug]);
 
   useEffect(() => {
@@ -139,9 +145,10 @@ export default function ProductDetailPage({
         body: JSON.stringify({ rating: Number(ratingInput), comment: commentInput })
       });
       setCommentInput('');
+      showToast('Review submitted. Thank you!', 'success');
       loadReviews();
     } catch (err) {
-      alert(err.message);
+      showToast(err.message || 'Could not submit review.', 'error');
     } finally {
       setSubmittingReview(false);
     }
@@ -160,10 +167,11 @@ export default function ProductDetailPage({
         onCartUpdated(updated, { openDrawer: false });
         onBuyNow();
       } else {
+        showToast('Added to cart.', 'success');
         onCartUpdated(updated, { openDrawer: true });
       }
     } catch (err) {
-      alert(err.message);
+      showToast(err.message || 'Could not add item to cart.', 'error');
     } finally {
       setAdding(false);
     }
@@ -171,6 +179,14 @@ export default function ProductDetailPage({
 
   return (
     <main className="catalog-main">
+      {toast && (
+        <Toast
+          message={toast.message}
+          type={toast.type}
+          onClose={() => setToast(null)}
+        />
+      )}
+
       <div className="breadcrumb-bar">
         <button type="button" className="ghost-btn" onClick={onBack}>
           ← Back to {product.category_name}
@@ -317,6 +333,57 @@ export default function ProductDetailPage({
               {chosenVariant ? (activePricing.salePrice * Number(qty || 1)).toFixed(0) : '0'}
             </button>
           </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(3, 1fr)',
+              gap: '8px',
+              marginTop: '14px',
+              padding: '12px',
+              borderRadius: '10px',
+              backgroundColor: '#fff7ed',
+              border: '1px solid #fed7aa',
+              textAlign: 'center',
+              fontSize: '0.78rem',
+              color: '#7c2d12'
+            }}
+          >
+            <div>
+              <strong>Secure Checkout</strong>
+              <div>UPI / Cards via PayU</div>
+            </div>
+            <div>
+              <strong>Dispatch 24–48h</strong>
+              <div>Est. 4–6 days</div>
+            </div>
+            <div>
+              <strong>Quality Checked</strong>
+              <div>Festive Packaging</div>
+            </div>
+          </div>
+
+          {(product.category_slug === 'kanha-ji-poshak' ||
+            product.category_slug === 'kids-ethnic-wear') && (
+            <details
+              style={{
+                marginTop: '12px',
+                padding: '10px 14px',
+                borderRadius: '8px',
+                border: '1px solid #e5e7eb',
+                fontSize: '0.86rem'
+              }}
+            >
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                Size Guide ({product.category_name})
+              </summary>
+              <p style={{ marginTop: '8px', color: '#4b5563', lineHeight: 1.5 }}>
+                {product.category_slug === 'kanha-ji-poshak'
+                  ? 'Size 0-1: ~2" height | Size 2-3: ~3.5" height | Size 4-5: ~5" height | Size 6+: 6"+ height.'
+                  : '1-2 Yrs (Chest 21") | 2-3 Yrs (Chest 22") | 4-5 Yrs (Chest 24") | 6-7 Yrs (Chest 26").'}
+              </p>
+            </details>
+          )}
 
           {product.care_instructions && (
             <div className="care-box">
