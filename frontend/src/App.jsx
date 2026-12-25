@@ -15,11 +15,56 @@ import ContactPage from './pages/ContactPage';
 import PrivacyPolicyPage from './pages/PrivacyPolicyPage';
 import ShippingPolicyPage from './pages/ShippingPolicyPage';
 import RefundPolicyPage from './pages/RefundPolicyPage';
+import PaymentConfirmationPage from './pages/PaymentConfirmationPage';
 import './App.css';
 
+const VALID_PAGES = new Set([
+  'shop',
+  'product',
+  'checkout',
+  'profile',
+  'admin',
+  'about',
+  'contact',
+  'privacy',
+  'shipping',
+  'refund',
+  'payment-confirmation'
+]);
+
+function readRouteFromUrl() {
+  const cleanPath = window.location.pathname.replace(/^\/+|\/+$/g, '');
+  if (!cleanPath) return { page: 'shop', slug: null };
+
+  if (cleanPath.startsWith('product/')) {
+    return {
+      page: 'product',
+      slug: decodeURIComponent(cleanPath.replace('product/', ''))
+    };
+  }
+
+  if (cleanPath.includes('payment-confirmation')) {
+    return { page: 'payment-confirmation', slug: null };
+  }
+
+  if (VALID_PAGES.has(cleanPath)) {
+    return { page: cleanPath, slug: null };
+  }
+
+  return { page: 'shop', slug: null };
+}
+
+function readOrderBannerFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const order = params.get('order') || params.get('txnid') || '';
+  const status = params.get('status') || '';
+  return order || status ? { order, status } : null;
+}
+
 export default function App() {
-  const [activePage, setActivePage] = useState('shop');
-  const [detailSlug, setDetailSlug] = useState(null);
+  const initialRoute = readRouteFromUrl();
+  const [activePage, setActivePage] = useState(initialRoute.page);
+  const [detailSlug, setDetailSlug] = useState(initialRoute.slug);
   const [searchQuery, setSearchQuery] = useState('');
   const [currentUser, setCurrentUser] = useState(() => safeReadUser());
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -32,12 +77,7 @@ export default function App() {
     () => safeReadStorage('subh_test_user_id') || '1'
   );
 
-  const [orderBanner, setOrderBanner] = useState(() => {
-    const params = new URLSearchParams(window.location.search);
-    const order = params.get('order');
-    const status = params.get('status');
-    return order ? { order, status } : null;
-  });
+  const [orderBanner, setOrderBanner] = useState(() => readOrderBannerFromUrl());
 
   const loadCart = useCallback(async () => {
     try {
@@ -53,6 +93,17 @@ export default function App() {
   useEffect(() => {
     loadCart();
   }, [loadCart]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = readRouteFromUrl();
+      setActivePage(next.page);
+      setDetailSlug(next.slug);
+      setOrderBanner(readOrderBannerFromUrl());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   function handleCartUpdated(updatedCart, { openDrawer = false } = {}) {
     setCart(updatedCart);
@@ -82,8 +133,22 @@ export default function App() {
     navigateTo('shop');
   }
 
-  function navigateTo(pageKey) {
+  function navigateTo(pageKey, slug = null) {
+    const resolvedSlug = pageKey === 'product' ? (slug ?? detailSlug) : null;
     setActivePage(pageKey);
+    setDetailSlug(resolvedSlug);
+
+    let nextPath = '/';
+    if (pageKey === 'product' && resolvedSlug) {
+      nextPath = `/product/${encodeURIComponent(resolvedSlug)}`;
+    } else if (pageKey !== 'shop') {
+      nextPath = `/${pageKey}`;
+    }
+
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({ page: pageKey, slug: resolvedSlug }, '', nextPath);
+    }
+
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -118,14 +183,14 @@ export default function App() {
       {orderBanner && (
         <div className={`order-banner ${orderBanner.status === 'success' ? 'ok' : 'warn'}`}>
           <div>
-            <strong>Order {orderBanner.order}</strong> — Payment status:{' '}
+            <strong>Order {orderBanner.order || 'Update'}</strong> — Payment status:{' '}
             <span>{orderBanner.status || 'updated'}</span>
           </div>
           <button
             type="button"
             onClick={() => {
               setOrderBanner(null);
-              window.history.replaceState({}, '', '/');
+              window.history.replaceState({}, '', window.location.pathname || '/');
             }}
           >
             Dismiss
@@ -134,15 +199,31 @@ export default function App() {
       )}
 
       {/* Main Page Content */}
+      {activePage === 'payment-confirmation' && (
+        <PaymentConfirmationPage
+          status={orderBanner?.status || 'failed'}
+          orderNumber={orderBanner?.order || ''}
+          onRetryCheckout={() => {
+            setOrderBanner(null);
+            navigateTo('checkout');
+          }}
+          onViewOrders={() => {
+            setOrderBanner(null);
+            navigateTo('profile');
+          }}
+          onBackToShop={() => {
+            setOrderBanner(null);
+            navigateTo('shop');
+          }}
+        />
+      )}
+
       {activePage === 'shop' && (
         <ShopPage
           searchQuery={searchQuery}
           testUserId={testUserId}
           onCartUpdated={handleCartUpdated}
-          onOpenDetail={(slug) => {
-            setDetailSlug(slug);
-            navigateTo('product');
-          }}
+          onOpenDetail={(slug) => navigateTo('product', slug)}
         />
       )}
 
