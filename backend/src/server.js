@@ -31,12 +31,20 @@ app.use(
 );
 
 // 2. Strict CORS in production, flexible in local dev
+
+
+
+
 const allowedOrigins = [
   process.env.FRONTEND_URL,
   'https://subhcollection.com',
   'https://www.subhcollection.com',
-  ...(!isProd ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : [])
+  ...(!isProd ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : []),
+  'http://localhost:5173',
+  'http://127.0.0.1:5173'
 ].filter(Boolean);
+
+
 
 app.use(
   cors({

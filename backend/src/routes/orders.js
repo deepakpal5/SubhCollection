@@ -42,6 +42,100 @@ function extractSnapshotItems(order) {
   return [];
 }
 
+function normalizeProductVariants(prod) {
+  const rawVariants = parseJsonSafe(prod.variants_json, []);
+  if (!Array.isArray(rawVariants)) return [];
+
+  return rawVariants.map((v, idx) => {
+    if (typeof v === 'object' && v !== null) {
+      const mrp = Number(v.mrp_price ?? v.mrp ?? v.price ?? 0);
+      const saleRaw = v.sale_price;
+      const salePrice =
+        saleRaw !== null && saleRaw !== undefined && saleRaw !== '' && Number(saleRaw) > 0
+          ? Number(saleRaw)
+          : null;
+      return {
+        id: Number(v.id || Number(prod.id) * 100 + idx + 1),
+        sku: v.sku || `${prod.sku}-V${idx + 1}`,
+        variant_label: v.variant_label || v.label || `Option ${idx + 1}`,
+        color: v.color || null,
+        price: mrp,
+        sale_price: salePrice,
+        stock_qty: Number(v.stock_qty ?? v.stock ?? 0),
+        weight_grams: Number(v.weight_grams ?? prod.weight_grams ?? 250)
+      };
+    }
+
+    return {
+      id: Number(prod.id) * 100 + idx + 1,
+      sku: `${prod.sku}-V${idx + 1}`,
+      variant_label: String(v),
+      color: null,
+      price: 0,
+      sale_price: null,
+      stock_qty: 0,
+      weight_grams: Number(prod.weight_grams ?? 250)
+    };
+  });
+}
+
+function resolveVariantForOrderItem(prod, rawItem, variants) {
+  const requestedVariantId =
+    rawItem.variant_id !== undefined && rawItem.variant_id !== null
+      ? Number(rawItem.variant_id)
+      : null;
+  const requestedLabel = String(rawItem.variant_label || '').trim().toLowerCase();
+  const requestedSku = String(rawItem.sku || '').trim().toLowerCase();
+
+  let variantIndex = -1;
+
+  if (requestedVariantId !== null && Number.isFinite(requestedVariantId)) {
+    variantIndex = variants.findIndex((v) => Number(v.id) === requestedVariantId);
+  }
+  if (variantIndex === -1 && requestedSku) {
+    variantIndex = variants.findIndex((v) => String(v.sku || '').toLowerCase() === requestedSku);
+  }
+  if (variantIndex === -1 && requestedLabel) {
+    variantIndex = variants.findIndex(
+      (v) => String(v.variant_label || '').toLowerCase() === requestedLabel
+    );
+  }
+  if (variantIndex === -1 && variants.length > 0) {
+    variantIndex = 0;
+  }
+
+  if (variantIndex >= 0) {
+    const variant = variants[variantIndex];
+    const effectivePrice =
+      variant.sale_price !== null && variant.sale_price > 0
+        ? variant.sale_price
+        : variant.price;
+    return {
+      variantIndex,
+      variantId: variant.id,
+      sku: variant.sku || prod.sku,
+      variantLabel: variant.variant_label || 'Standard',
+      unitPrice: Number(effectivePrice || 0),
+      stockQty: Number(variant.stock_qty ?? 0),
+      weightGrams: Number(variant.weight_grams ?? prod.weight_grams ?? 250)
+    };
+  }
+
+  const specs = parseJsonSafe(prod.specs_json, {});
+  const fallbackPrice = Number(specs.sale_price ?? specs.price ?? 0);
+  const fallbackStock = Number(specs.stock_qty ?? 0);
+
+  return {
+    variantIndex: -1,
+    variantId: null,
+    sku: prod.sku,
+    variantLabel: String(rawItem.variant_label || 'Standard').trim() || 'Standard',
+    unitPrice: fallbackPrice,
+    stockQty: fallbackStock,
+    weightGrams: Number(prod.weight_grams ?? 250)
+  };
+}
+
 async function ensureOrderItemsMaterialized(conn, orderId, orderRow) {
   if (!orderId || !isOrderPaid(orderRow)) return;
 
@@ -225,9 +319,8 @@ router.post('/', async (req, res, next) => {
            p.id,
            p.sku,
            p.title,
-           p.price,
-           p.sale_price,
-           p.stock_qty,
+           p.variants_json,
+           p.specs_json,
            p.weight_grams,
            p.is_active,
            c.slug AS category_slug,
@@ -246,31 +339,48 @@ router.post('/', async (req, res, next) => {
       }
 
       const prod = prodRows[0];
-      if (Number(prod.stock_qty) < qty) {
+      const variants = normalizeProductVariants(prod);
+      const resolved = resolveVariantForOrderItem(prod, raw, variants);
+
+      if (resolved.stockQty < qty) {
         await conn.rollback();
-        return res
-          .status(400)
-          .json({ success: false, message: `Insufficient stock for ${prod.title}.` });
+        return res.status(400).json({
+          success: false,
+          message: `Insufficient stock for ${prod.title} (${resolved.variantLabel}).`
+        });
       }
 
-      const unitPrice =
-        prod.sale_price !== null && prod.sale_price !== undefined
-          ? Number(prod.sale_price)
-          : Number(prod.price);
+      if (resolved.variantIndex >= 0) {
+        const rawVariants = parseJsonSafe(prod.variants_json, []);
+        if (Array.isArray(rawVariants) && typeof rawVariants[resolved.variantIndex] === 'object') {
+          const currentStock = Number(
+            rawVariants[resolved.variantIndex].stock_qty ??
+              rawVariants[resolved.variantIndex].stock ??
+              resolved.stockQty
+          );
+          rawVariants[resolved.variantIndex] = {
+            ...rawVariants[resolved.variantIndex],
+            stock_qty: Math.max(0, currentStock - qty)
+          };
+          await conn.query('UPDATE products SET variants_json = ? WHERE id = ?', [
+            JSON.stringify(rawVariants),
+            prod.id
+          ]);
+        }
+      }
 
-      await conn.query('UPDATE products SET stock_qty = stock_qty - ? WHERE id = ?', [qty, prod.id]);
-
-      const lineTotal = Number((unitPrice * qty).toFixed(2));
+      const lineTotal = Number((resolved.unitPrice * qty).toFixed(2));
 
       preparedItems.push({
         product_id: prod.id,
-        sku: prod.sku,
+        variant_id: resolved.variantId,
+        sku: resolved.sku,
         product_title: prod.title,
-        variant_label: String(raw.variant_label || 'Standard').trim(),
-        unit_price: unitPrice,
+        variant_label: resolved.variantLabel,
+        unit_price: resolved.unitPrice,
         quantity: qty,
         line_total: lineTotal,
-        weight_grams: Number(prod.weight_grams || 250),
+        weight_grams: resolved.weightGrams,
         category_slug: prod.category_slug || '',
         category_name: prod.category_name || ''
       });
@@ -372,16 +482,42 @@ router.patch('/:id/cancel', async (req, res, next) => {
 
     if (Number(order.stock_deducted) === 1) {
       const [dbItems] = await conn.query(
-        'SELECT product_id, quantity FROM order_items WHERE order_id = ?',
+        'SELECT product_id, variant_label, quantity FROM order_items WHERE order_id = ?',
         [orderId]
       );
       const restoreItems = dbItems.length > 0 ? dbItems : extractSnapshotItems(order);
       for (const item of restoreItems) {
-        if (item.product_id) {
-          await conn.query('UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?', [
-            Number(item.quantity || 1),
-            Number(item.product_id)
-          ]);
+        if (!item.product_id) continue;
+        const qty = Number(item.quantity || 1);
+        const [prodRows] = await conn.query(
+          'SELECT id, variants_json FROM products WHERE id = ? FOR UPDATE',
+          [Number(item.product_id)]
+        );
+        if (prodRows.length === 0) continue;
+
+        const rawVariants = parseJsonSafe(prodRows[0].variants_json, []);
+        if (Array.isArray(rawVariants) && rawVariants.length > 0) {
+          const targetLabel = String(item.variant_label || '').trim().toLowerCase();
+          const idx = rawVariants.findIndex(
+            (v) =>
+              (item.variant_id && Number(v?.id) === Number(item.variant_id)) ||
+              (targetLabel &&
+                String(v?.variant_label || v?.label || '').toLowerCase() === targetLabel)
+          );
+          const restoreIdx = idx >= 0 ? idx : 0;
+          if (typeof rawVariants[restoreIdx] === 'object' && rawVariants[restoreIdx] !== null) {
+            const currentStock = Number(
+              rawVariants[restoreIdx].stock_qty ?? rawVariants[restoreIdx].stock ?? 0
+            );
+            rawVariants[restoreIdx] = {
+              ...rawVariants[restoreIdx],
+              stock_qty: currentStock + qty
+            };
+            await conn.query('UPDATE products SET variants_json = ? WHERE id = ?', [
+              JSON.stringify(rawVariants),
+              prodRows[0].id
+            ]);
+          }
         }
       }
     }
